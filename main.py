@@ -1,12 +1,17 @@
 """把 Markdown 渲染成图片，通过已有的 t2i（Playwright 截图）服务出图。
 
 公式用 KaTeX 在本地 Node 里服务端渲染，截图端不需要再拉 CDN。
+截图服务返回的图片会先下载到本机临时目录，再把本地文件发到聊天：
+既不用把内网/本地服务地址暴露出去，也避免平台去拉一个它访问不到的 URL。
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import tempfile
+import time
 from pathlib import Path
 
 import aiohttp
@@ -17,6 +22,40 @@ PLUGIN_DIR = Path(__file__).resolve().parent
 RENDER_JS = PLUGIN_DIR / "render.js"
 DEFAULT_ENDPOINT = "http://127.0.0.1:8999"
 MAX_MARKDOWN_CHARS = 20000
+
+# 图片落地目录：系统临时目录下的固定子目录，按内容哈希命名，重复渲染只覆盖不堆积
+TEMP_DIRNAME = "astrbot-md2img"
+TEMP_TTL_SECONDS = 24 * 60 * 60
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
+
+_IMAGE_SIGNATURES: tuple[tuple[bytes, str], ...] = (
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"\xff\xd8\xff", "jpg"),
+    (b"GIF87a", "gif"),
+    (b"GIF89a", "gif"),
+    (b"BM", "bmp"),
+)
+
+
+def _is_image_bytes(data: bytes) -> bool:
+    if any(data.startswith(signature) for signature, _ in _IMAGE_SIGNATURES):
+        return True
+    return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def _image_extension(data: bytes, content_type: str) -> str:
+    for signature, ext in _IMAGE_SIGNATURES:
+        if data.startswith(signature):
+            return ext
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    return {
+        "image/jpeg": "jpg",
+        "image/webp": "webp",
+        "image/gif": "gif",
+        "image/bmp": "bmp",
+    }.get(ctype, "png")
 
 
 class Md转图(Star):
@@ -45,8 +84,10 @@ class Md转图(Star):
         self.viewport_width = max(480, min(width, 1600))
         self.max_chars = max(500, min(max_chars, 80000))
         self.timeout = max(8, min(timeout, 120))
+        self.temp_dir = Path(tempfile.gettempdir()) / TEMP_DIRNAME
         logger.info(
-            f"[md转图] 已加载 endpoint={self.endpoint} width={self.viewport_width}"
+            f"[md转图] 已加载 endpoint={self.endpoint} "
+            f"width={self.viewport_width} temp_dir={self.temp_dir}"
         )
 
     async def _markdown_to_html(self, markdown: str, title: str) -> str:
@@ -80,7 +121,8 @@ class Md转图(Star):
             raise RuntimeError("Markdown 渲染结果为空")
         return html
 
-    async def _screenshot(self, html: str) -> str:
+    async def _call_t2i(self, html: str) -> str:
+        """调用截图服务，返回图片 id（或服务直接给出的图片地址）。"""
         body = {
             "html": html,
             "json": True,
@@ -104,15 +146,92 @@ class Md转图(Star):
             data = json.loads(text)
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"t2i 返回不是 JSON: {text[:200]}") from exc
-        if data.get("code") not in (0, None) and not data.get("data"):
+        if not isinstance(data, dict):
+            raise RuntimeError(f"t2i 返回结构异常: {str(data)[:200]}")
+
+        payload = data.get("data")
+        ref = ""
+        if isinstance(payload, dict):
+            ref = payload.get("url") or payload.get("id") or ""
+        elif isinstance(payload, str):
+            ref = payload
+        if not ref:
+            ref = data.get("url") or data.get("id") or ""
+        if data.get("code") not in (0, None) and not ref:
             raise RuntimeError(f"t2i 渲染失败: {data}")
-        image_id = (data.get("data") or {}).get("id")
-        if not image_id:
+        if not ref:
             raise RuntimeError(f"t2i 没有返回图片 id: {data}")
-        image_id = str(image_id).lstrip("/")
-        if image_id.startswith("data/"):
-            image_id = image_id[len("data/") :]
-        return f"{self.endpoint}/text2img/data/{image_id}"
+        return str(ref)
+
+    async def _download_image(self, ref: str) -> tuple[bytes, str]:
+        """把截图结果取回内存，返回 (图片字节, Content-Type)。"""
+        ref = ref.strip()
+        if ref.startswith(("http://", "https://")):
+            urls = [ref]
+        else:
+            image_id = ref.lstrip("/")
+            if image_id.startswith("data/"):
+                image_id = image_id[len("data/") :]
+            # 不同版本的 t2i 服务静态路径不一致，两种都试一次
+            urls = [
+                f"{self.endpoint}/text2img/data/{image_id}",
+                f"{self.endpoint}/text2img/{image_id}",
+            ]
+
+        timeout = aiohttp.ClientTimeout(total=self.timeout + 10)
+        last_error = "未知错误"
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for url in urls:
+                try:
+                    async with session.get(url) as resp:
+                        if resp.status != 200:
+                            last_error = f"HTTP {resp.status} ({url})"
+                            continue
+                        content_type = resp.headers.get("Content-Type", "")
+                        data = await resp.read()
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    last_error = f"{type(exc).__name__}: {exc}"
+                    continue
+                if not data:
+                    last_error = "返回内容为空"
+                    continue
+                if len(data) > MAX_IMAGE_BYTES:
+                    raise RuntimeError(
+                        f"图片过大（{len(data) / 1024 / 1024:.1f} MB，"
+                        f"上限 {MAX_IMAGE_BYTES // 1024 // 1024} MB）"
+                    )
+                if not _is_image_bytes(data):
+                    last_error = f"返回内容不是图片（{content_type or '未知类型'}）"
+                    continue
+                return data, content_type
+        raise RuntimeError(f"取回渲染图片失败: {last_error}")
+
+    def _cleanup_temp_dir(self) -> None:
+        """顺手清掉过期的临时图片，失败不影响出图。"""
+        try:
+            now = time.time()
+            for item in self.temp_dir.iterdir():
+                if not item.is_file() or not item.name.startswith("md-"):
+                    continue
+                try:
+                    if now - item.stat().st_mtime > TEMP_TTL_SECONDS:
+                        item.unlink()
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
+    def _save_temp_image(self, data: bytes, content_type: str) -> Path:
+        self._cleanup_temp_dir()
+        ext = _image_extension(data, content_type)
+        digest = hashlib.sha256(data).hexdigest()[:12]
+        path = self.temp_dir / f"md-{digest}.{ext}"
+        try:
+            self.temp_dir.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        except OSError as exc:
+            raise RuntimeError(f"写入临时文件失败: {exc}") from exc
+        return path
 
     async def render_and_send(
         self,
@@ -129,9 +248,12 @@ class Md转图(Star):
                 "请拆成几段再渲染。"
             )
         html = await self._markdown_to_html(markdown, title.strip())
-        image_url = await self._screenshot(html)
-        await event.send(event.image_result(image_url))
-        return f"已把 Markdown 渲染成图片并发送。图片地址: {image_url}"
+        image_ref = await self._call_t2i(html)
+        data, content_type = await self._download_image(image_ref)
+        path = self._save_temp_image(data, content_type)
+        await event.send(event.image_result(str(path)))
+        size_kb = max(1, len(data) // 1024)
+        return f"已把 Markdown 渲染成图片并发送（{size_kb} KB，本地临时文件）。"
 
     @filter.llm_tool(name="render_markdown_image")
     async def render_markdown_image(

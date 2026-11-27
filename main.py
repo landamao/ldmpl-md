@@ -1,7 +1,7 @@
 """把 Markdown 渲染成图片，通过已有的 t2i（Playwright 截图）服务出图。
 
 公式用 KaTeX 在本地 Node 里服务端渲染，截图端不需要再拉 CDN。
-截图服务返回的图片会先下载到本机临时目录，再把本地文件发到聊天：
+截图服务返回的图片会先下载到插件自己的临时目录，再把本地文件发到聊天：
 既不用把内网/本地服务地址暴露出去，也避免平台去拉一个它访问不到的 URL。
 """
 
@@ -21,9 +21,11 @@ from astrbot.api.event import AstrMessageEvent, filter
 PLUGIN_DIR = Path(__file__).resolve().parent
 RENDER_JS = PLUGIN_DIR / "render.js"
 DEFAULT_ENDPOINT = "http://127.0.0.1:8999"
+PLUGIN_NAME = "md转图"
 MAX_MARKDOWN_CHARS = 20000
 
-# 图片落地目录：系统临时目录下的固定子目录，按内容哈希命名，重复渲染只覆盖不堆积
+# 图片落地目录：插件自建在 data/plugin_data/<插件>/tmp，按内容哈希命名，
+# 重复渲染只覆盖不堆积；随插件数据一起管理，不散落到系统 temp
 TEMP_DIRNAME = "astrbot-md2img"
 TEMP_TTL_SECONDS = 24 * 60 * 60
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
@@ -58,6 +60,26 @@ def _image_extension(data: bytes, content_type: str) -> str:
     }.get(ctype, "png")
 
 
+def _plugin_temp_dir() -> Path:
+    """插件自己的临时目录，优先落在 data/plugin_data/<插件>/tmp。
+
+    不指望系统 temp：容器和桌面端都可能不可写，也会留下一堆跟机器人无关的残留。
+    只有在拿不到 AstrBot 数据目录时（比如别的发行版）才退回系统 temp。
+    """
+    try:
+        from astrbot.core.star.star_tools import StarTools
+
+        return Path(StarTools.get_data_dir(PLUGIN_NAME)) / "tmp"
+    except Exception:
+        pass
+    try:
+        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+        return Path(get_astrbot_data_path()) / "tmp" / "md2img"
+    except Exception:
+        return Path(tempfile.gettempdir()) / TEMP_DIRNAME
+
+
 class Md转图(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -84,7 +106,16 @@ class Md转图(Star):
         self.viewport_width = max(480, min(width, 1600))
         self.max_chars = max(500, min(max_chars, 80000))
         self.timeout = max(8, min(timeout, 120))
-        self.temp_dir = Path(tempfile.gettempdir()) / TEMP_DIRNAME
+        self.temp_dir = _plugin_temp_dir()
+        try:
+            self.temp_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            fallback = Path(tempfile.gettempdir()) / TEMP_DIRNAME
+            logger.warning(
+                f"[md转图] 无法创建临时目录 {self.temp_dir}: {exc}，改用 {fallback}"
+            )
+            self.temp_dir = fallback
+        self._cleanup_temp_dir()
         logger.info(
             f"[md转图] 已加载 endpoint={self.endpoint} "
             f"width={self.viewport_width} temp_dir={self.temp_dir}"
@@ -253,7 +284,7 @@ class Md转图(Star):
         path = self._save_temp_image(data, content_type)
         await event.send(event.image_result(str(path)))
         size_kb = max(1, len(data) // 1024)
-        return f"已把 Markdown 渲染成图片并发送（{size_kb} KB，本地临时文件）。"
+        return f"已把 Markdown 渲染成图片并发送（{size_kb} KB）。本地临时文件: {path}"
 
     @filter.llm_tool(name="render_markdown_image")
     async def render_markdown_image(

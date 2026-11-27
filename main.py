@@ -194,8 +194,8 @@ class Md转图(Star):
             raise RuntimeError(f"t2i 没有返回图片 id: {data}")
         return str(ref)
 
-    async def _download_image(self, ref: str) -> tuple[bytes, str]:
-        """把截图结果取回内存，返回 (图片字节, Content-Type)。"""
+    async def _download_image(self, ref: str) -> tuple[bytes, str, str]:
+        """把截图结果取回内存，返回 (图片字节, Content-Type, 命中地址)。"""
         ref = ref.strip()
         if ref.startswith(("http://", "https://")):
             urls = [ref]
@@ -234,7 +234,7 @@ class Md转图(Star):
                 if not _is_image_bytes(data):
                     last_error = f"返回内容不是图片（{content_type or '未知类型'}）"
                     continue
-                return data, content_type
+                return data, content_type, url
         raise RuntimeError(f"取回渲染图片失败: {last_error}")
 
     def _cleanup_temp_dir(self) -> None:
@@ -269,7 +269,10 @@ class Md转图(Star):
         event: AstrMessageEvent,
         markdown: str,
         title: str = "",
+        *,
+        with_url: bool = False,
     ) -> str:
+        """渲染并发图。with_url=True 时额外回传截图服务的图片地址（给指令用）。"""
         markdown = (markdown or "").strip()
         if not markdown:
             return "没有收到要渲染的 Markdown 内容。"
@@ -280,11 +283,16 @@ class Md转图(Star):
             )
         html = await self._markdown_to_html(markdown, title.strip())
         image_ref = await self._call_t2i(html)
-        data, content_type = await self._download_image(image_ref)
+        data, content_type, image_url = await self._download_image(image_ref)
         path = self._save_temp_image(data, content_type)
         await event.send(event.image_result(str(path)))
         size_kb = max(1, len(data) // 1024)
-        return f"已把 Markdown 渲染成图片并发送（{size_kb} KB）。本地临时文件: {path}"
+        msg = f"已把 Markdown 渲染成图片并发送（{size_kb} KB）"
+        if with_url:
+            msg += f"。图片地址: {image_url}\n本地临时文件: {path}"
+        else:
+            msg += f"。本地临时文件: {path}"
+        return msg
 
     @filter.llm_tool(name="render_markdown_image")
     async def render_markdown_image(
@@ -297,6 +305,7 @@ class Md转图(Star):
 
         适合长回答、带公式、表格、代码块的内容。公式用 KaTeX（$行内$ 与 $$块级$$），
         代码块会高亮，表格会画边框。调用后图片会直接发到聊天里，不要再把同一段内容用纯文本重复发一遍。
+        返回值里带图片的本地临时文件绝对路径，后续需要本地文件时可以直接用这个路径。
 
         Args:
             markdown(string): 要渲染的 Markdown 原文。支持标题、列表、表格、代码块、引用，以及 $...$ / $$...$$ 公式。
@@ -321,7 +330,7 @@ class Md转图(Star):
             yield event.plain_result("用法：/md转图 后面直接跟 Markdown 内容")
             return
         try:
-            msg = await self.render_and_send(event, text)
+            msg = await self.render_and_send(event, text, with_url=True)
         except Exception as exc:
             logger.error(f"[md转图] 指令渲染失败: {exc}", exc_info=True)
             yield event.plain_result(f"渲染失败: {exc}")

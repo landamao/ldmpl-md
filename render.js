@@ -8,7 +8,6 @@
 const fs = require("fs");
 const path = require("path");
 const MarkdownIt = require("markdown-it");
-const { katex } = require("@mdit/plugin-katex");
 const hljs = require("highlight.js");
 
 const katexCssPath = require.resolve("katex/dist/katex.min.css");
@@ -157,7 +156,10 @@ function wrapBareTex(markdown) {
   return src;
 }
 
-function buildMarkdown() {
+async function buildMarkdown() {
+  // @mdit/plugin-katex 1.x 是纯 ESM 包，CommonJS 的 require() 加载不了，
+  // 这里用动态 import() 在 Node 18+ 下加载。
+  const { katex } = await import("@mdit/plugin-katex");
   const md = new MarkdownIt({
     html: false,
     linkify: true,
@@ -258,7 +260,7 @@ async function main() {
     process.exit(2);
   }
   const markdown = wrapBareTex(String(payload.markdown || ""));
-  const md = buildMarkdown();
+  const md = await buildMarkdown();
   const body = md.render(markdown);
   const title = String(payload.title || "").replace(/[<>&]/g, (c) => ({
     "<": "&lt;", ">": "&gt;", "&": "&amp;",
